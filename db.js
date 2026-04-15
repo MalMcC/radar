@@ -1,114 +1,99 @@
-/**
- * db.js — SQLite database setup for Radar
- * Schema: agents, users, seen_events, alerts
- */
+const { Pool } = require('pg')
 
-const Database = require('better-sqlite3');
-const path = require('path');
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL && process.env.DATABASE_URL.includes('railway') 
+    ? { rejectUnauthorized: false } 
+    : false
+})
 
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'radar.db');
-
-let db;
-
-function getDb() {
-  if (!db) {
-    db = new Database(DB_PATH);
-    db.pragma('journal_mode = WAL');
-    db.pragma('foreign_keys = ON');
-  }
-  return db;
-}
-
-function initDb() {
-  const db = getDb();
-
-  db.exec(`
+async function init() {
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS agents (
-      id               INTEGER PRIMARY KEY AUTOINCREMENT,
-      slug             TEXT    NOT NULL UNIQUE,
-      name             TEXT    NOT NULL,
-      logo_url         TEXT,
-      active           INTEGER NOT NULL DEFAULT 1
+      id SERIAL PRIMARY KEY,
+      slug TEXT UNIQUE NOT NULL,
+      name TEXT NOT NULL,
+      logo_url TEXT NOT NULL,
+      active BOOLEAN DEFAULT true,
+      created_at TIMESTAMPTZ DEFAULT now()
     );
 
     CREATE TABLE IF NOT EXISTS users (
-      id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-      postcode             TEXT    NOT NULL,
-      lat                  REAL,
-      lon                  REAL,
-      radius_km            REAL    NOT NULL DEFAULT 1.0,
-      notifications_enabled INTEGER NOT NULL DEFAULT 1,
-      referring_agent_id   INTEGER REFERENCES agents(id)
+      id SERIAL PRIMARY KEY,
+      postcode TEXT NOT NULL,
+      lat DOUBLE PRECISION,
+      lon DOUBLE PRECISION,
+      radius_km DOUBLE PRECISION DEFAULT 1.0,
+      notifications_enabled BOOLEAN DEFAULT true,
+      referring_agent_id INTEGER REFERENCES agents(id),
+      created_at TIMESTAMPTZ DEFAULT now()
     );
 
     CREATE TABLE IF NOT EXISTS seen_events (
-      source       TEXT    NOT NULL,
-      external_id  TEXT    NOT NULL,
-      user_id      INTEGER NOT NULL REFERENCES users(id),
-      seen_at      TEXT    NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (source, external_id, user_id)
+      id SERIAL PRIMARY KEY,
+      source TEXT NOT NULL,
+      external_id TEXT NOT NULL,
+      user_id INTEGER REFERENCES users(id),
+      seen_at TIMESTAMPTZ DEFAULT now(),
+      UNIQUE(source, external_id, user_id)
     );
 
     CREATE TABLE IF NOT EXISTS alerts (
-      id          INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id     INTEGER NOT NULL REFERENCES users(id),
-      type        TEXT    NOT NULL,
-      title       TEXT    NOT NULL,
-      address     TEXT,
-      detail      TEXT,
-      source_url  TEXT,
-      occurred_at TEXT,
-      created_at  TEXT    NOT NULL DEFAULT (datetime('now'))
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id),
+      type TEXT NOT NULL,
+      title TEXT NOT NULL,
+      address TEXT,
+      detail TEXT,
+      source_url TEXT,
+      occurred_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ DEFAULT now()
     );
-  `);
+  `)
 
   // Seed test user if none exist
-  const userCount = db.prepare('SELECT COUNT(*) as n FROM users').get();
-  if (userCount.n === 0) {
-    db.prepare(`
-      INSERT INTO users (postcode, radius_km, notifications_enabled)
-      VALUES (?, ?, ?)
-    `).run('BS1 4JT', 1, 1);
-    console.log('[db] Seeded test user: BS1 4JT, radius 1km');
+  const { rows } = await pool.query('SELECT COUNT(*) FROM users')
+  if (parseInt(rows[0].count) === 0) {
+    await pool.query(
+      `INSERT INTO users (postcode, radius_km, notifications_enabled) VALUES ($1, $2, $3)`,
+      ['BS1 4JT', 1.0, true]
+    )
+    console.log('[db] Seeded test user: BS1 4JT')
   }
 
-  console.log('[db] Database ready at', DB_PATH);
-  return db;
+  console.log('[db] Schema ready')
 }
 
-function hasSeen(source, externalId, userId) {
-  const db = getDb();
-  const row = db.prepare(
-    'SELECT 1 FROM seen_events WHERE source=? AND external_id=? AND user_id=?'
-  ).get(source, externalId, userId);
-  return !!row;
+async function getUsers() {
+  const { rows } = await pool.query('SELECT * FROM users WHERE notifications_enabled = true')
+  return rows
 }
 
-function markSeen(source, externalId, userId) {
-  const db = getDb();
-  db.prepare(
-    'INSERT OR IGNORE INTO seen_events (source, external_id, user_id) VALUES (?, ?, ?)'
-  ).run(source, externalId, userId);
+async function hasSeenEvent(source, externalId, userId) {
+  const { rows } = await pool.query(
+    'SELECT 1 FROM seen_events WHERE source=$1 AND external_id=$2 AND user_id=$3',
+    [source, externalId, userId]
+  )
+  return rows.length > 0
 }
 
-function createAlert({ userId, type, title, address, detail, sourceUrl, occurredAt }) {
-  const db = getDb();
-  const stmt = db.prepare(`
-    INSERT INTO alerts (user_id, type, title, address, detail, source_url, occurred_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-  `);
-  const info = stmt.run(userId, type, title, address || null, detail || null, sourceUrl || null, occurredAt || null);
-  return info.lastInsertRowid;
+async function markEventSeen(source, externalId, userId) {
+  await pool.query(
+    'INSERT INTO seen_events (source, external_id, user_id) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+    [source, externalId, userId]
+  )
 }
 
-function getAllActiveUsers() {
-  const db = getDb();
-  return db.prepare('SELECT * FROM users WHERE notifications_enabled = 1').all();
+async function saveAlert(alert) {
+  await pool.query(
+    `INSERT INTO alerts (user_id, type, title, address, detail, source_url, occurred_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [alert.userId, alert.type, alert.title, alert.address, alert.detail, alert.sourceUrl, alert.occurredAt]
+  )
 }
 
-function updateUserLatLon(userId, lat, lon) {
-  const db = getDb();
-  db.prepare('UPDATE users SET lat=?, lon=? WHERE id=?').run(lat, lon, userId);
+async function updateUserGeo(userId, lat, lon) {
+  await pool.query('UPDATE users SET lat=$1, lon=$2 WHERE id=$3', [lat, lon, userId])
 }
 
-module.exports = { initDb, getDb, hasSeen, markSeen, createAlert, getAllActiveUsers, updateUserLatLon };
+module.exports = { init, getUsers, hasSeenEvent, markEventSeen, saveAlert, updateUserGeo, pool }
