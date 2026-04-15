@@ -23,11 +23,28 @@ async function runPollers() {
   console.log(`[radar] ===== Poll cycle complete =====\n`);
 }
 
+// Keep Railway happy: log a heartbeat every 30 minutes so the process
+// doesn't appear idle between scheduled polls.
+setInterval(() => console.log('[radar] ❤️ alive'), 30 * 60 * 1000);
+
+// Catch-all handlers — log errors but keep the process alive.
+process.on('unhandledRejection', (reason) => {
+  console.error('[radar] Unhandled promise rejection (kept alive):', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('[radar] Uncaught exception (kept alive):', err);
+});
+
 async function main() {
   console.log('[radar] 🏠 Radar starting up…');
 
   // Initialise DB (creates tables + seeds test user)
-  await initDb();
+  try {
+    await initDb();
+  } catch (err) {
+    console.error('[radar] DB init failed (will retry on next poll):', err);
+  }
 
   // Schedule: 4× daily at 06:00, 10:00, 14:00, 18:00 UTC
   const schedule = '0 6,10,14,18 * * *';
@@ -37,13 +54,17 @@ async function main() {
   // Run immediately on startup so we can verify everything works
   if (process.env.RUN_ON_START !== 'false') {
     console.log('[radar] Running initial poll on startup…');
-    await runPollers();
+    try {
+      await runPollers();
+    } catch (err) {
+      console.error('[radar] Startup poll failed (cron will retry):', err);
+    }
   }
 
   console.log('[radar] ✅ Radar is running. Waiting for next scheduled poll…');
 }
 
 main().catch(err => {
-  console.error('[radar] Fatal error:', err);
-  process.exit(1);
+  // Log but do NOT exit — let the cron keep running
+  console.error('[radar] Error during startup (process kept alive):', err);
 });
