@@ -6,7 +6,7 @@
  */
 
 const cron = require('node-cron');
-const { initDb } = require('./db');
+const { init: initDb } = require('./db');
 const { pollLandRegistry } = require('./poller-land-registry');
 const { pollPlanning } = require('./poller-planning');
 
@@ -27,7 +27,7 @@ async function main() {
   console.log('[radar] 🏠 Radar starting up…');
 
   // Initialise DB (creates tables + seeds test user)
-  initDb();
+  await initDb();
 
   // Schedule: 4× daily at 06:00, 10:00, 14:00, 18:00 UTC
   const schedule = '0 6,10,14,18 * * *';
